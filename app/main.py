@@ -218,7 +218,7 @@ async def _send_error(websocket: WebSocket, message: str, code: int = 1008) -> N
     try:
         await websocket.send_json({"type": "error", "error": message})
     except Exception:
-        pass
+        LOGGER.debug("could not send websocket error")
 
 
 async def _connection_for(username: str) -> WebSocket | None:
@@ -366,6 +366,11 @@ def health() -> dict[str, str]:
 @app.post("/api/register", status_code=201)
 def register(payload: RegisterRequest, request: Request) -> dict[str, Any]:
     username = _validate_username(payload.username)
+    # This setting reserves the account name; public registration never grants
+    # administrator privileges. Existing database roles remain authoritative.
+    admin_username = os.environ.get("ADMIN_USERNAME", "").strip()
+    if admin_username and username == admin_username:
+        raise HTTPException(status_code=403, detail="username reserved for administration")
     signing_key = payload.signing_public_key or payload.ed25519_pub
     exchange_key = payload.exchange_public_key or payload.x25519_pub
     if not signing_key or not exchange_key:
@@ -375,19 +380,19 @@ def register(payload: RegisterRequest, request: Request) -> dict[str, Any]:
         )
     ed_pub = _validate_public_key(signing_key, "signing")
     x_pub = _validate_public_key(exchange_key, "exchange")
-    admin_username = os.environ.get("ADMIN_USERNAME", "").strip()
     created = db.create_user(
         username,
         auth.hash_password(payload.password),
         ed_pub,
         x_pub,
-        is_admin=bool(admin_username and username == admin_username),
+        is_admin=False,
     )
     if not created:
         raise HTTPException(status_code=409, detail="username already registered")
     db.add_audit(username, "register", username)
     user = db.get_user(username)
-    assert user is not None
+    if user is None:
+        raise HTTPException(status_code=500, detail="internal server error")
     return _auth_response(user)
 
 
@@ -506,7 +511,7 @@ async def websocket_endpoint(websocket: WebSocket):
         try:
             await old.close(code=4001, reason="new session connected")
         except Exception:
-            pass
+            LOGGER.debug("could not close previous websocket session")
 
     db.add_audit(username, "websocket_connected", username)
     try:
@@ -516,7 +521,18 @@ async def websocket_endpoint(websocket: WebSocket):
             if not await _deliver(record):
                 break
         while True:
-            raw = await websocket.receive_text()
+            remaining = claims["exp"] - time.time()
+            if remaining <= 0:
+                await websocket.close(code=1008, reason="invalid or expired session")
+                break
+            raw = await asyncio.wait_for(websocket.receive_text(), timeout=remaining)
+            # A frame can arrive at the expiry boundary, including when the
+            # socket has been continuously active. Recheck before any effects.
+            try:
+                auth.verify_token(token)
+            except ValueError:
+                await websocket.close(code=1008, reason="invalid or expired session")
+                break
             if len(raw.encode("utf-8")) > MAX_WEBSOCKET_BYTES:
                 await _send_error(websocket, "message too large")
                 continue
@@ -575,6 +591,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 await _send_error(websocket, "unknown message type")
     except WebSocketDisconnect:
         pass
+    except asyncio.TimeoutError:
+        await websocket.close(code=1008, reason="invalid or expired session")
     except Exception:
         LOGGER.exception("websocket failure for user %s", username)
     finally:
